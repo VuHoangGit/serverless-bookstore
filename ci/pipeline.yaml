@@ -1,0 +1,331 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Optional GitHub-to-SAM build, test, deploy, and storefront publishing pipeline.
+
+Parameters:
+  RepositoryFullName:
+    Type: String
+    AllowedPattern: '[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+'
+    Description: GitHub repository in owner/name form.
+  BranchName:
+    Type: String
+    Default: dev
+    AllowedPattern: '[A-Za-z0-9_.\/-]+'
+  ApplicationStackName:
+    Type: String
+    Default: bookstore-dev
+    AllowedPattern: '[A-Za-z0-9-]+'
+  Stage:
+    Type: String
+    Default: dev
+    AllowedValues:
+      - dev
+      - prod
+  TableName:
+    Type: String
+    Default: books
+    AllowedPattern: '[A-Za-z0-9_.-]+'
+  CloudFormationExecutionRoleArn:
+    Type: String
+    AllowedPattern: 'arn:[A-Za-z0-9-]+:iam::[0-9]{12}:role/.+'
+    Description: Existing, least-privilege role trusted by CloudFormation for the application stack.
+  FrontendBucketName:
+    Type: String
+    AllowedPattern: '[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]'
+    Description: FrontendBucketName output from the application stack.
+  FrontendDistributionId:
+    Type: String
+    AllowedPattern: '[A-Z0-9]+'
+    Description: FrontendDistributionId output from the application stack.
+  ConnectionName:
+    Type: String
+    Default: bookstore-github
+    AllowedPattern: '[A-Za-z0-9-]+'
+
+Resources:
+  GitHubConnection:
+    Type: AWS::CodeStarConnections::Connection
+    DeletionPolicy: Delete
+    Properties:
+      ConnectionName: !Ref ConnectionName
+      ProviderType: GitHub
+
+  PipelineArtifactsBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireOldArtifactVersions
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 30
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+
+  PipelineArtifactsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref PipelineArtifactsBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action:
+              - s3:DeleteObject
+              - s3:GetObject
+              - s3:GetObjectVersion
+              - s3:ListBucket
+              - s3:PutObject
+            Resource:
+              - !GetAtt PipelineArtifactsBucket.Arn
+              - !Sub '${PipelineArtifactsBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: false
+
+  BuildLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/aws/codebuild/${AWS::StackName}-bookstore'
+      RetentionInDays: 14
+
+  CodeBuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codebuild.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: BuildDeployAndPublish
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteBuildLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub '${BuildLogGroup.Arn}:*'
+              - Sid: UsePipelineArtifacts
+                Effect: Allow
+                Action:
+                  - s3:AbortMultipartUpload
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:PutObjectTagging
+                Resource: !Sub '${PipelineArtifactsBucket.Arn}/*'
+              - Sid: ReadPipelineArtifactBucket
+                Effect: Allow
+                Action:
+                  - s3:GetBucketLocation
+                  - s3:ListBucket
+                Resource: !GetAtt PipelineArtifactsBucket.Arn
+              - Sid: UpdateApplicationStack
+                Effect: Allow
+                Action:
+                  - cloudformation:CreateChangeSet
+                  - cloudformation:DeleteChangeSet
+                  - cloudformation:DescribeChangeSet
+                  - cloudformation:DescribeStackEvents
+                  - cloudformation:DescribeStacks
+                  - cloudformation:ExecuteChangeSet
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${ApplicationStackName}/*'
+                  - !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:changeSet/${ApplicationStackName}/*'
+              - Sid: PassApplicationExecutionRole
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !Ref CloudFormationExecutionRoleArn
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: cloudformation.amazonaws.com
+              - Sid: PublishStorefront
+                Effect: Allow
+                Action:
+                  - s3:AbortMultipartUpload
+                  - s3:DeleteObject
+                  - s3:GetObject
+                  - s3:PutObject
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${FrontendBucketName}/*'
+              - Sid: ReadStorefrontBucket
+                Effect: Allow
+                Action:
+                  - s3:GetBucketLocation
+                  - s3:ListBucket
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${FrontendBucketName}'
+              - Sid: InvalidateStorefrontCache
+                Effect: Allow
+                Action: cloudfront:CreateInvalidation
+                Resource: !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${FrontendDistributionId}'
+
+  CodeBuildProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub '${AWS::StackName}-bookstore'
+      Description: Validate, test, build, deploy SAM, and publish the storefront.
+      ServiceRole: !GetAtt CodeBuildRole.Arn
+      Artifacts:
+        Type: CODEPIPELINE
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/standard:7.0
+        ImagePullCredentialsType: CODEBUILD
+        EnvironmentVariables:
+          - Name: ARTIFACT_BUCKET
+            Value: !Ref PipelineArtifactsBucket
+          - Name: STACK_NAME
+            Value: !Ref ApplicationStackName
+          - Name: TARGET_REGION
+            Value: !Ref AWS::Region
+          - Name: DEPLOYMENT_ROLE_ARN
+            Value: !Ref CloudFormationExecutionRoleArn
+          - Name: STAGE
+            Value: !Ref Stage
+          - Name: TABLE_NAME
+            Value: !Ref TableName
+          - Name: FRONTEND_BUCKET
+            Value: !Ref FrontendBucketName
+          - Name: FRONTEND_DISTRIBUTION_ID
+            Value: !Ref FrontendDistributionId
+      Source:
+        Type: CODEPIPELINE
+        BuildSpec: ci/buildspec.yml
+      TimeoutInMinutes: 20
+      LogsConfig:
+        CloudWatchLogs:
+          Status: ENABLED
+          GroupName: !Ref BuildLogGroup
+
+  CodePipelineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codepipeline.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: RunBookstorePipeline
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: UseRepositoryConnection
+                Effect: Allow
+                Action:
+                  - codeconnections:UseConnection
+                  - codestar-connections:UseConnection
+                Resource:
+                  - !GetAtt GitHubConnection.ConnectionArn
+                  - !Sub
+                    - 'arn:${AWS::Partition}:codeconnections:${AWS::Region}:${AWS::AccountId}:connection/${ConnectionId}'
+                    - ConnectionId: !Select
+                        - 1
+                        - !Split
+                          - /
+                          - !GetAtt GitHubConnection.ConnectionArn
+                Condition:
+                  StringEquals:
+                    codeconnections:FullRepositoryId: !Ref RepositoryFullName
+                    codeconnections:BranchName: !Ref BranchName
+              - Sid: UsePipelineArtifacts
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                  - s3:PutObject
+                Resource: !Sub '${PipelineArtifactsBucket.Arn}/*'
+              - Sid: ReadPipelineArtifactBucket
+                Effect: Allow
+                Action:
+                  - s3:GetBucketAcl
+                  - s3:GetBucketLocation
+                  - s3:GetBucketVersioning
+                Resource: !GetAtt PipelineArtifactsBucket.Arn
+              - Sid: StartBuild
+                Effect: Allow
+                Action:
+                  - codebuild:BatchGetBuilds
+                  - codebuild:StartBuild
+                Resource: !GetAtt CodeBuildProject.Arn
+              - Sid: PassBuildRole
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt CodeBuildRole.Arn
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: codebuild.amazonaws.com
+
+  BookstorePipeline:
+    Type: AWS::CodePipeline::Pipeline
+    Properties:
+      Name: !Sub '${AWS::StackName}-bookstore'
+      PipelineType: V2
+      ExecutionMode: QUEUED
+      RoleArn: !GetAtt CodePipelineRole.Arn
+      ArtifactStore:
+        Type: S3
+        Location: !Ref PipelineArtifactsBucket
+      Stages:
+        - Name: Source
+          Actions:
+            - Name: GitHubSource
+              ActionTypeId:
+                Category: Source
+                Owner: AWS
+                Provider: CodeStarSourceConnection
+                Version: '1'
+              Configuration:
+                ConnectionArn: !GetAtt GitHubConnection.ConnectionArn
+                FullRepositoryId: !Ref RepositoryFullName
+                BranchName: !Ref BranchName
+                DetectChanges: true
+                OutputArtifactFormat: CODE_ZIP
+              OutputArtifacts:
+                - Name: SourceArtifact
+              RunOrder: 1
+        - Name: BuildAndDeploy
+          Actions:
+            - Name: ValidateBuildDeploy
+              ActionTypeId:
+                Category: Build
+                Owner: AWS
+                Provider: CodeBuild
+                Version: '1'
+              Configuration:
+                ProjectName: !Ref CodeBuildProject
+              InputArtifacts:
+                - Name: SourceArtifact
+              RunOrder: 1
+
+Outputs:
+  PipelineName:
+    Description: CodePipeline that builds and deploys the application.
+    Value: !Ref BookstorePipeline
+  GitHubConnectionArn:
+    Description: Complete the pending GitHub authorization for this connection in the AWS Console.
+    Value: !GetAtt GitHubConnection.ConnectionArn
+  ArtifactBucketName:
+    Description: Dedicated pipeline artifact bucket; empty it before deleting this stack.
+    Value: !Ref PipelineArtifactsBucket

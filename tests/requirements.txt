@@ -1,2 +1,3 @@
 pytest
 boto3
+-r ../src/pillow_layer/requirements.txt

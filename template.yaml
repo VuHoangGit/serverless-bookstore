@@ -1,12 +1,25 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
 Description: >-
-  Serverless bookstore API — uses an on-demand DynamoDB table and a paginated
-  Lambda scan to return the public book catalogue.
+  Serverless bookstore with private S3 uploads and CloudFront hosting; direct
+  uploads bypass API payload limits and thumbnails are processed asynchronously.
 
 Metadata:
   AWSToolsMetrics:
     AWSAgentToolkit: aws-cloudformation@3
+  com.aws.cloudformation.Context:
+    arch: Browser -> CloudFront/OAC -> private S3; Cognito -> API -> Lambda -> DynamoDB/S3; S3 -> async resize -> separate bucket
+    must:
+      - Write and delete routes require Cognito; catalogue and health routes stay public
+      - Keep S3 public access blocked, encrypted at rest, and HTTPS-only
+      - Never deploy with root credentials; dev budgets alert but do not cap charges
+    ref:
+      - at: docs/architecture.md
+        has: design rationale, security boundaries, and lifecycle constraints
+        scope: same repo
+      - at: docs/api-spec.md
+        has: route, authorization, and response contracts
+        scope: same repo
 
 Parameters:
   Stage:
@@ -23,12 +36,23 @@ Parameters:
     MaxLength: 200
     AllowedPattern: '[A-Za-z0-9_.-]+'
     Description: Base name for the DynamoDB books table.
+  AlarmEmail:
+    Type: String
+    Default: ''
+    Description: Optional email recipient; confirm the SNS subscription after deployment.
+
+Conditions:
+  HasAlarmEmail: !Not
+    - !Equals
+      - !Ref AlarmEmail
+      - ''
 
 Globals:
   Function:
     Runtime: python3.12
     Timeout: 10
     MemorySize: 256
+    Tracing: Active
 
 Resources:
   # PAY_PER_REQUEST keeps the demo table capacity-managed and avoids idle throughput.
@@ -47,17 +71,245 @@ Resources:
         - AttributeName: id
           KeyType: HASH
 
-  # The catalogue is public; write routes and authentication are added in later sprints.
+  # Private source images use SSE-S3; versioning is intentionally off for the disposable demo.
+  # sam delete requires the bucket to be empty; retain HTTPS-only access and short-lived signed URLs.
+  OriginalImageBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      BucketName: !Sub '${AWS::StackName}-${Stage}-original-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders:
+              - '*'
+            AllowedMethods:
+              - POST
+              - GET
+            AllowedOrigins:
+              - '*'
+            ExposedHeaders:
+              - ETag
+            MaxAge: 3000
+
+  # Keep generated thumbnails private and separate to prevent recursive S3 triggers.
+  ResizedImageBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      BucketName: !Sub '${AWS::StackName}-${Stage}-resized-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders:
+              - '*'
+            AllowedMethods:
+              - GET
+            AllowedOrigins:
+              - '*'
+            ExposedHeaders:
+              - ETag
+            MaxAge: 3000
+
+  # Presigned uploads and downloads must use HTTPS; public access remains blocked separately.
+  OriginalImageBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref OriginalImageBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action:
+              - s3:DeleteObject
+              - s3:GetObject
+              - s3:ListBucket
+              - s3:PutObject
+            Resource:
+              - !GetAtt OriginalImageBucket.Arn
+              - !Sub '${OriginalImageBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: false
+
+  # Keep the future thumbnail bucket HTTPS-only before it receives objects.
+  ResizedImageBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ResizedImageBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action:
+              - s3:DeleteObject
+              - s3:GetObject
+              - s3:PutObject
+            Resource:
+              - !GetAtt ResizedImageBucket.Arn
+              - !Sub '${ResizedImageBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: false
+
+  # Keep GET/health public; authenticate upload initiation, finalization, and deletion.
+  # OPTIONS must remain unauthenticated so browser CORS preflights can complete.
   BookstoreApi:
     Type: AWS::Serverless::Api
     Properties:
+      Name: !Sub '${AWS::StackName}-${Stage}'
       StageName: !Ref Stage
+      TracingEnabled: true
+      MethodSettings:
+        - ResourcePath: '/*'
+          HttpMethod: '*'
+          MetricsEnabled: true
+      Auth:
+        Authorizers:
+          CognitoAuthorizer:
+            UserPoolArn: !GetAtt BookstoreUserPool.Arn
       Cors:
         AllowOrigin: "'*'"
-        AllowMethods: "'GET,OPTIONS'"
+        AllowMethods: "'GET,POST,DELETE,OPTIONS'"
         AllowHeaders: "'Content-Type,Authorization'"
 
-  # Scan all pages so DynamoDB's 1 MB per-response limit cannot truncate the catalogue.
+  # API Gateway errors need CORS headers and the same JSON contract as Lambda responses.
+  ApiUnauthorizedResponse:
+    Type: AWS::ApiGateway::GatewayResponse
+    Properties:
+      RestApiId: !Ref BookstoreApi
+      ResponseType: UNAUTHORIZED
+      ResponseParameters:
+        gatewayresponse.header.Access-Control-Allow-Headers: "'Content-Type,Authorization'"
+        gatewayresponse.header.Access-Control-Allow-Methods: "'GET,POST,DELETE,OPTIONS'"
+        gatewayresponse.header.Access-Control-Allow-Origin: "'*'"
+      ResponseTemplates:
+        application/json: '{"error":"Authentication required","requestId":"$context.requestId"}'
+
+  ApiAccessDeniedResponse:
+    Type: AWS::ApiGateway::GatewayResponse
+    Properties:
+      RestApiId: !Ref BookstoreApi
+      ResponseType: ACCESS_DENIED
+      ResponseParameters:
+        gatewayresponse.header.Access-Control-Allow-Headers: "'Content-Type,Authorization'"
+        gatewayresponse.header.Access-Control-Allow-Methods: "'GET,POST,DELETE,OPTIONS'"
+        gatewayresponse.header.Access-Control-Allow-Origin: "'*'"
+      ResponseTemplates:
+        application/json: '{"error":"Access denied","requestId":"$context.requestId"}'
+
+  ApiDefault4xxResponse:
+    Type: AWS::ApiGateway::GatewayResponse
+    Properties:
+      RestApiId: !Ref BookstoreApi
+      ResponseType: DEFAULT_4XX
+      ResponseParameters:
+        gatewayresponse.header.Access-Control-Allow-Headers: "'Content-Type,Authorization'"
+        gatewayresponse.header.Access-Control-Allow-Methods: "'GET,POST,DELETE,OPTIONS'"
+        gatewayresponse.header.Access-Control-Allow-Origin: "'*'"
+      ResponseTemplates:
+        application/json: '{"error":"Request rejected by API Gateway","requestId":"$context.requestId"}'
+
+  ApiDefault5xxResponse:
+    Type: AWS::ApiGateway::GatewayResponse
+    Properties:
+      RestApiId: !Ref BookstoreApi
+      ResponseType: DEFAULT_5XX
+      ResponseParameters:
+        gatewayresponse.header.Access-Control-Allow-Headers: "'Content-Type,Authorization'"
+        gatewayresponse.header.Access-Control-Allow-Methods: "'GET,POST,DELETE,OPTIONS'"
+        gatewayresponse.header.Access-Control-Allow-Origin: "'*'"
+      ResponseTemplates:
+        application/json: '{"error":"API Gateway failure","requestId":"$context.requestId"}'
+
+  # Email is the sign-in name; verification and the password classes are required for new members.
+  BookstoreUserPool:
+    Type: AWS::Cognito::UserPool
+    DeletionPolicy: Delete
+    Properties:
+      UserPoolName: !Sub '${AWS::StackName}-${Stage}-users'
+      UsernameAttributes:
+        - email
+      AutoVerifiedAttributes:
+        - email
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+          RequireUppercase: true
+
+  # Public browser client: no secret, SRP only, short JWTs, revocable rotating refresh tokens.
+  BookstoreUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref BookstoreUserPool
+      ClientName: !Sub '${AWS::StackName}-${Stage}-web'
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+      EnableTokenRevocation: true
+      PreventUserExistenceErrors: ENABLED
+      RefreshTokenRotation:
+        Feature: ENABLED
+        RetryGracePeriodSeconds: 30
+      AccessTokenValidity: 10
+      IdTokenValidity: 10
+      RefreshTokenValidity: 7
+      TokenValidityUnits:
+        AccessToken: minutes
+        IdToken: minutes
+        RefreshToken: days
+
+  # Failed asynchronous resize events remain available for diagnosis and replay.
+  ResizeDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      QueueName: !Sub '${AWS::StackName}-${Stage}-resize-dlq'
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  # Keep Pillow isolated to the image worker rather than increasing every Lambda package.
+  PillowLayer:
+    Type: AWS::Serverless::LayerVersion
+    Properties:
+      ContentUri: src/pillow_layer/
+      CompatibleRuntimes:
+        - python3.12
+      RetentionPolicy: Delete
+    Metadata:
+      BuildMethod: python3.12
+
+  # Scan the demo catalogue and issue 15-minute GET URLs for private original images.
   ListDataFunction:
     Type: AWS::Serverless::Function
     Properties:
@@ -66,9 +318,22 @@ Resources:
       Environment:
         Variables:
           TABLE_NAME: !Ref BooksTable
+          BUCKET_ORIGINAL: !Ref OriginalImageBucket
+          BUCKET_RESIZED: !Ref ResizedImageBucket
       Policies:
-        - DynamoDBReadPolicy:
-            TableName: !Ref BooksTable
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:Scan
+              Resource: !GetAtt BooksTable.Arn
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+              Resource: !Sub '${OriginalImageBucket.Arn}/original/*'
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+              Resource: !Sub '${ResizedImageBucket.Arn}/resized/*'
       Events:
         GetBooks:
           Type: Api
@@ -77,10 +342,650 @@ Resources:
             Path: /books
             Method: get
 
+  # Browser flow: request a 15-minute S3 POST form, upload directly, then finalize metadata.
+  # Direct upload avoids API Gateway/Lambda payload limits.
+  WriteDataFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: write_data.app.lambda_handler
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref BooksTable
+          BUCKET_ORIGINAL: !Ref OriginalImageBucket
+          BUCKET_RESIZED: !Ref ResizedImageBucket
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+                - s3:PutObject
+              Resource: !Sub '${OriginalImageBucket.Arn}/original/*'
+            - Effect: Allow
+              Action:
+                - s3:ListBucket
+              Resource: !GetAtt OriginalImageBucket.Arn
+            - Effect: Allow
+              Action:
+                - dynamodb:PutItem
+              Resource: !GetAtt BooksTable.Arn
+      Events:
+        CreateBook:
+          Type: Api
+          Properties:
+            RestApiId: !Ref BookstoreApi
+            Path: /books
+            Method: post
+            Auth:
+              Authorizer: CognitoAuthorizer
+        CreateBookUpload:
+          Type: Api
+          Properties:
+            RestApiId: !Ref BookstoreApi
+            Path: /books/upload-url
+            Method: post
+            Auth:
+              Authorizer: CognitoAuthorizer
+
+  # S3 invokes this worker asynchronously; the source bucket name comes from the event.
+  # The deterministic read ARN avoids a dependency cycle with the source bucket notification.
+  ResizeImageFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: resize_image.app.lambda_handler
+      Timeout: 25
+      MemorySize: 512
+      Layers:
+        - !Ref PillowLayer
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref BooksTable
+          BUCKET_RESIZED: !Ref ResizedImageBucket
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+              Resource: !GetAtt BooksTable.Arn
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+              Resource: !Sub 'arn:${AWS::Partition}:s3:::${AWS::StackName}-${Stage}-original-${AWS::AccountId}-${AWS::Region}/original/*'
+            - Effect: Allow
+              Action:
+                - s3:PutObject
+              Resource: !Sub '${ResizedImageBucket.Arn}/resized/*'
+            - Effect: Allow
+              Action:
+                - sqs:SendMessage
+              Resource: !GetAtt ResizeDeadLetterQueue.Arn
+      EventInvokeConfig:
+        MaximumEventAgeInSeconds: 21600
+        MaximumRetryAttempts: 2
+        DestinationConfig:
+          OnFailure:
+            Destination: !GetAtt ResizeDeadLetterQueue.Arn
+      Events:
+        NewJpeg:
+          Type: S3
+          Properties:
+            Bucket: !Ref OriginalImageBucket
+            Events: s3:ObjectCreated:*
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: original/
+                  - Name: suffix
+                    Value: .jpg
+        NewPng:
+          Type: S3
+          Properties:
+            Bucket: !Ref OriginalImageBucket
+            Events: s3:ObjectCreated:*
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: original/
+                  - Name: suffix
+                    Value: .png
+
+  # Missing S3 objects are harmless; metadata is deleted only after image deletion succeeds.
+  DeleteDataFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: delete_data.app.lambda_handler
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref BooksTable
+          BUCKET_ORIGINAL: !Ref OriginalImageBucket
+          BUCKET_RESIZED: !Ref ResizedImageBucket
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:UpdateItem
+                - dynamodb:DeleteItem
+              Resource: !GetAtt BooksTable.Arn
+            - Effect: Allow
+              Action:
+                - s3:DeleteObject
+              Resource:
+                - !Sub '${OriginalImageBucket.Arn}/original/*'
+                - !Sub '${ResizedImageBucket.Arn}/resized/*'
+      Events:
+        DeleteBook:
+          Type: Api
+          Properties:
+            RestApiId: !Ref BookstoreApi
+            Path: /books/{id}
+            Method: delete
+            Auth:
+              Authorizer: CognitoAuthorizer
+
+  # This is an API reachability check, not a deep check of downstream dependencies.
+  HealthCheckFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: health_check.app.lambda_handler
+      Environment:
+        Variables:
+          APP_VERSION: '1.0.0'
+      Events:
+        HealthCheck:
+          Type: Api
+          Properties:
+            RestApiId: !Ref BookstoreApi
+            Path: /health
+            Method: get
+
+  # CloudFront is the only reader; keep static assets private, encrypted, and disposable with dev.
+  FrontendAssetBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+  # OAC signs every origin request; do not replace this with a public bucket or website endpoint.
+  FrontendOriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub '${AWS::StackName}-${Stage}-frontend-oac'
+        Description: CloudFront-only access to the private frontend bucket.
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  # Cache fingerprinted build assets; index.html is invalidated on publish.
+  FrontendCachePolicy:
+    Type: AWS::CloudFront::CachePolicy
+    Properties:
+      CachePolicyConfig:
+        Name: !Sub '${AWS::StackName}-${Stage}-frontend-cache'
+        MinTTL: 0
+        DefaultTTL: 3600
+        MaxTTL: 31536000
+        ParametersInCacheKeyAndForwardedToOrigin:
+          EnableAcceptEncodingBrotli: true
+          EnableAcceptEncodingGzip: true
+          CookiesConfig:
+            CookieBehavior: none
+          HeadersConfig:
+            HeaderBehavior: none
+          QueryStringsConfig:
+            QueryStringBehavior: none
+
+  # Runtime config contains stack-specific public IDs and must not be cached.
+  FrontendRuntimeConfigCachePolicy:
+    Type: AWS::CloudFront::CachePolicy
+    Properties:
+      CachePolicyConfig:
+        Name: !Sub '${AWS::StackName}-${Stage}-runtime-config'
+        MinTTL: 0
+        DefaultTTL: 0
+        MaxTTL: 0
+        ParametersInCacheKeyAndForwardedToOrigin:
+          EnableAcceptEncodingBrotli: true
+          EnableAcceptEncodingGzip: true
+          CookiesConfig:
+            CookieBehavior: none
+          HeadersConfig:
+            HeaderBehavior: none
+          QueryStringsConfig:
+            QueryStringBehavior: none
+
+  # Restrict browser connections to this stack's API, Cognito, and private image buckets.
+  FrontendSecurityHeadersPolicy:
+    Type: AWS::CloudFront::ResponseHeadersPolicy
+    Properties:
+      ResponseHeadersPolicyConfig:
+        Name: !Sub '${AWS::StackName}-${Stage}-security-headers'
+        SecurityHeadersConfig:
+          ContentSecurityPolicy:
+            ContentSecurityPolicy: !Sub >-
+              default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none';
+              connect-src 'self' https://${BookstoreApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}
+              https://cognito-idp.${AWS::Region}.${AWS::URLSuffix}
+              https://${OriginalImageBucket}.s3.${AWS::Region}.${AWS::URLSuffix};
+              img-src 'self' data: https://${OriginalImageBucket}.s3.${AWS::Region}.${AWS::URLSuffix}
+              https://${ResizedImageBucket}.s3.${AWS::Region}.${AWS::URLSuffix};
+              style-src 'self'; script-src 'self'; form-action 'self'
+            Override: true
+          ContentTypeOptions:
+            Override: true
+          FrameOptions:
+            FrameOption: DENY
+            Override: true
+          ReferrerPolicy:
+            ReferrerPolicy: strict-origin-when-cross-origin
+            Override: true
+          StrictTransportSecurity:
+            AccessControlMaxAgeSec: 31536000
+            IncludeSubdomains: true
+            Preload: true
+            Override: true
+
+  # Default CloudFront TLS hostname avoids custom-domain/ACM prerequisites.
+  FrontendDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub '${AWS::StackName}-${Stage} bookstore storefront'
+        DefaultRootObject: index.html
+        PriceClass: PriceClass_100
+        HttpVersion: http2and3
+        Origins:
+          - Id: FrontendS3Origin
+            DomainName: !GetAtt FrontendAssetBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt FrontendOriginAccessControl.Id
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+        DefaultCacheBehavior:
+          TargetOriginId: FrontendS3Origin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods:
+            - GET
+            - HEAD
+          CachedMethods:
+            - GET
+            - HEAD
+          Compress: true
+          CachePolicyId: !Ref FrontendCachePolicy
+          ResponseHeadersPolicyId: !Ref FrontendSecurityHeadersPolicy
+        CacheBehaviors:
+          - PathPattern: app-config.js
+            TargetOriginId: FrontendS3Origin
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods:
+              - GET
+              - HEAD
+            CachedMethods:
+              - GET
+              - HEAD
+            Compress: true
+            CachePolicyId: !Ref FrontendRuntimeConfigCachePolicy
+            ResponseHeadersPolicyId: !Ref FrontendSecurityHeadersPolicy
+        ViewerCertificate:
+          CloudFrontDefaultCertificate: true
+
+  # Allow only this distribution (confused-deputy guard) and deny all non-TLS data access.
+  FrontendAssetBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref FrontendAssetBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudFrontReadOnly
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub '${FrontendAssetBucket.Arn}/*'
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${FrontendDistribution}'
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action:
+              - s3:DeleteObject
+              - s3:GetObject
+              - s3:ListBucket
+              - s3:PutObject
+            Resource:
+              - !GetAtt FrontendAssetBucket.Arn
+              - !Sub '${FrontendAssetBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: false
+
+  ListDataLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${ListDataFunction}'
+      RetentionInDays: 14
+
+  WriteDataLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${WriteDataFunction}'
+      RetentionInDays: 14
+
+  ResizeImageLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${ResizeImageFunction}'
+      RetentionInDays: 14
+
+  DeleteDataLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${DeleteDataFunction}'
+      RetentionInDays: 14
+
+  HealthCheckLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${HealthCheckFunction}'
+      RetentionInDays: 14
+
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    DeletionPolicy: Delete
+    Properties:
+      TopicName: !Sub '${AWS::StackName}-${Stage}-alarms'
+      Subscription: !If
+        - HasAlarmEmail
+        - - Endpoint: !Ref AlarmEmail
+            Protocol: email
+        - !Ref AWS::NoValue
+
+  Api5xxRateAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${AWS::StackName}-${Stage}-api-5xx-rate'
+      AlarmDescription: API 5xx responses exceed 1 percent over a five-minute period.
+      ActionsEnabled: true
+      AlarmActions:
+        - !Ref AlarmTopic
+      ComparisonOperator: GreaterThanThreshold
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      Threshold: 1
+      TreatMissingData: notBreaching
+      Metrics:
+        - Id: errors
+          MetricStat:
+            Metric:
+              Namespace: AWS/ApiGateway
+              MetricName: 5XXError
+              Dimensions:
+                - Name: ApiName
+                  Value: !Sub '${AWS::StackName}-${Stage}'
+                - Name: Stage
+                  Value: !Ref Stage
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+        - Id: requests
+          MetricStat:
+            Metric:
+              Namespace: AWS/ApiGateway
+              MetricName: Count
+              Dimensions:
+                - Name: ApiName
+                  Value: !Sub '${AWS::StackName}-${Stage}'
+                - Name: Stage
+                  Value: !Ref Stage
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+        - Id: rate
+          Expression: IF(requests > 0, 100 * errors / requests, 0)
+          Label: API 5xx error percentage
+          ReturnData: true
+
+  LambdaErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${AWS::StackName}-${Stage}-lambda-errors'
+      AlarmDescription: One or more bookstore Lambda functions reported an error.
+      ActionsEnabled: true
+      AlarmActions:
+        - !Ref AlarmTopic
+      ComparisonOperator: GreaterThanThreshold
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      Threshold: 0
+      TreatMissingData: notBreaching
+      Metrics:
+        - Id: total
+          Expression: e1 + e2 + e3 + e4 + e5
+          Label: Lambda errors
+          ReturnData: true
+        - Id: e1
+          MetricStat:
+            Metric:
+              Namespace: AWS/Lambda
+              MetricName: Errors
+              Dimensions:
+                - Name: FunctionName
+                  Value: !Ref ListDataFunction
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+        - Id: e2
+          MetricStat:
+            Metric:
+              Namespace: AWS/Lambda
+              MetricName: Errors
+              Dimensions:
+                - Name: FunctionName
+                  Value: !Ref WriteDataFunction
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+        - Id: e3
+          MetricStat:
+            Metric:
+              Namespace: AWS/Lambda
+              MetricName: Errors
+              Dimensions:
+                - Name: FunctionName
+                  Value: !Ref ResizeImageFunction
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+        - Id: e4
+          MetricStat:
+            Metric:
+              Namespace: AWS/Lambda
+              MetricName: Errors
+              Dimensions:
+                - Name: FunctionName
+                  Value: !Ref DeleteDataFunction
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+        - Id: e5
+          MetricStat:
+            Metric:
+              Namespace: AWS/Lambda
+              MetricName: Errors
+              Dimensions:
+                - Name: FunctionName
+                  Value: !Ref HealthCheckFunction
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+
+  BookstoreDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${AWS::StackName}-${Stage}-operations'
+      DashboardBody: !Sub |
+        {
+          "start": "-PT8H",
+          "periodOverride": "inherit",
+          "widgets": [
+            {
+              "type": "alarm",
+              "x": 0, "y": 0, "width": 24, "height": 3,
+              "properties": {
+                "title": "Alarm status",
+                "alarms": [
+                  "${Api5xxRateAlarm.Arn}",
+                  "${LambdaErrorsAlarm.Arn}"
+                ]
+              }
+            },
+            {
+              "type": "metric",
+              "x": 0, "y": 3, "width": 12, "height": 6,
+              "properties": {
+                "title": "API requests and errors",
+                "region": "${AWS::Region}",
+                "period": 300,
+                "metrics": [
+                  ["AWS/ApiGateway", "Count", "ApiName", "${AWS::StackName}-${Stage}", "Stage", "${Stage}", {"stat": "Sum", "label": "Requests"}],
+                  [".", "4XXError", ".", ".", ".", ".", {"stat": "Sum"}],
+                  [".", "5XXError", ".", ".", ".", ".", {"stat": "Sum"}]
+                ]
+              }
+            },
+            {
+              "type": "metric",
+              "x": 12, "y": 3, "width": 12, "height": 6,
+              "properties": {
+                "title": "API latency p95 (ms)",
+                "region": "${AWS::Region}",
+                "period": 300,
+                "metrics": [
+                  ["AWS/ApiGateway", "Latency", "ApiName", "${AWS::StackName}-${Stage}", "Stage", "${Stage}", {"stat": "p95", "label": "API p95"}],
+                  [".", "IntegrationLatency", ".", ".", ".", ".", {"stat": "p95", "label": "Integration p95"}]
+                ]
+              }
+            },
+            {
+              "type": "metric",
+              "x": 0, "y": 9, "width": 12, "height": 6,
+              "properties": {
+                "title": "Lambda invocations and errors",
+                "region": "${AWS::Region}",
+                "period": 300,
+                "metrics": [
+                  ["AWS/Lambda", "Invocations", "FunctionName", "${ListDataFunction}", {"stat": "Sum", "label": "List"}],
+                  [".", "Errors", ".", ".", {"stat": "Sum", "label": "List errors"}],
+                  [".", "Invocations", "FunctionName", "${WriteDataFunction}", {"stat": "Sum", "label": "Write"}],
+                  [".", "Errors", ".", ".", {"stat": "Sum", "label": "Write errors"}],
+                  [".", "Invocations", "FunctionName", "${ResizeImageFunction}", {"stat": "Sum", "label": "Resize"}],
+                  [".", "Errors", ".", ".", {"stat": "Sum", "label": "Resize errors"}],
+                  [".", "Invocations", "FunctionName", "${DeleteDataFunction}", {"stat": "Sum", "label": "Delete"}],
+                  [".", "Errors", ".", ".", {"stat": "Sum", "label": "Delete errors"}],
+                  [".", "Invocations", "FunctionName", "${HealthCheckFunction}", {"stat": "Sum", "label": "Health"}],
+                  [".", "Errors", ".", ".", {"stat": "Sum", "label": "Health errors"}]
+                ]
+              }
+            },
+            {
+              "type": "metric",
+              "x": 12, "y": 9, "width": 12, "height": 6,
+              "properties": {
+                "title": "Lambda duration p95 (ms)",
+                "region": "${AWS::Region}",
+                "period": 300,
+                "metrics": [
+                  ["AWS/Lambda", "Duration", "FunctionName", "${ListDataFunction}", {"stat": "p95", "label": "List"}],
+                  [".", "Duration", "FunctionName", "${WriteDataFunction}", {"stat": "p95", "label": "Write"}],
+                  [".", "Duration", "FunctionName", "${ResizeImageFunction}", {"stat": "p95", "label": "Resize"}],
+                  [".", "Duration", "FunctionName", "${DeleteDataFunction}", {"stat": "p95", "label": "Delete"}],
+                  [".", "Duration", "FunctionName", "${HealthCheckFunction}", {"stat": "p95", "label": "Health"}]
+                ]
+              }
+            },
+            {
+              "type": "metric",
+              "x": 0, "y": 15, "width": 24, "height": 6,
+              "properties": {
+                "title": "Lambda throttles and concurrency",
+                "region": "${AWS::Region}",
+                "period": 300,
+                "metrics": [
+                  ["AWS/Lambda", "Throttles", "FunctionName", "${ListDataFunction}", {"stat": "Sum", "label": "List throttles"}],
+                  [".", "Throttles", "FunctionName", "${WriteDataFunction}", {"stat": "Sum", "label": "Write throttles"}],
+                  [".", "Throttles", "FunctionName", "${ResizeImageFunction}", {"stat": "Sum", "label": "Resize throttles"}],
+                  [".", "Throttles", "FunctionName", "${DeleteDataFunction}", {"stat": "Sum", "label": "Delete throttles"}],
+                  [".", "Throttles", "FunctionName", "${HealthCheckFunction}", {"stat": "Sum", "label": "Health throttles"}],
+                  [".", "ConcurrentExecutions", "FunctionName", "${ListDataFunction}", {"stat": "Maximum", "yAxis": "right", "label": "List concurrent"}],
+                  [".", "ConcurrentExecutions", "FunctionName", "${WriteDataFunction}", {"stat": "Maximum", "yAxis": "right", "label": "Write concurrent"}],
+                  [".", "ConcurrentExecutions", "FunctionName", "${ResizeImageFunction}", {"stat": "Maximum", "yAxis": "right", "label": "Resize concurrent"}],
+                  [".", "ConcurrentExecutions", "FunctionName", "${DeleteDataFunction}", {"stat": "Maximum", "yAxis": "right", "label": "Delete concurrent"}],
+                  [".", "ConcurrentExecutions", "FunctionName", "${HealthCheckFunction}", {"stat": "Maximum", "yAxis": "right", "label": "Health concurrent"}]
+                ]
+              }
+            }
+          ]
+        }
+
 Outputs:
   ApiUrl:
     Description: GET /books endpoint for this stage.
     Value: !Sub 'https://${BookstoreApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/${Stage}/books'
+  ApiBaseUrl:
+    Description: API base URL for this stage, without a route path.
+    Value: !Sub 'https://${BookstoreApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/${Stage}'
+  UserPoolId:
+    Description: Cognito user pool for storefront authentication.
+    Value: !Ref BookstoreUserPool
+  UserPoolClientId:
+    Description: Public Cognito app client ID; it has no client secret.
+    Value: !Ref BookstoreUserPoolClient
+  FrontendUrl:
+    Description: HTTPS URL of the CloudFront-hosted storefront.
+    Value: !Sub 'https://${FrontendDistribution.DomainName}'
+  FrontendBucketName:
+    Description: Private S3 bucket containing the storefront build.
+    Value: !Ref FrontendAssetBucket
+  FrontendDistributionId:
+    Description: CloudFront distribution to invalidate after publishing assets.
+    Value: !Ref FrontendDistribution
   TableName:
     Description: Physical name of the DynamoDB books table.
     Value: !Ref BooksTable
+  OriginalBucketName:
+    Description: Private bucket for uploaded original book covers.
+    Value: !Ref OriginalImageBucket
+  ResizedBucketName:
+    Description: Private bucket for resized book covers.
+    Value: !Ref ResizedImageBucket
+  HealthUrl:
+    Description: Unauthenticated API reachability check.
+    Value: !Sub 'https://${BookstoreApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/${Stage}/health'
+  DashboardName:
+    Description: CloudWatch operations dashboard for this stage.
+    Value: !Ref BookstoreDashboard
+  AlarmTopicArn:
+    Description: SNS topic used by the API and Lambda error alarms.
+    Value: !Ref AlarmTopic

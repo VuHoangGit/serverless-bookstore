@@ -243,6 +243,7 @@ $RECYCLE.BIN/
 # AWS SAM
 .aws-sam/
 *.zip
+packaged.yaml
 
 # Local configuration and credentials
 .env
@@ -250,5 +251,9 @@ $RECYCLE.BIN/
 *.pem
 credentials
 samconfig.local.toml
+
+### Frontend ###
+node_modules/
+frontend/dist/
 
 # End of https://www.gitignore.io/api/osx,linux,python,windows,pycharm,visualstudiocode

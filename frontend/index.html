@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#f5f2eb" />
+    <meta
+      name="description"
+      content="Browse the Serverless Bookstore and manage your book collection."
+    />
+    <title>Serverless Bookstore</title>
+    <link rel="icon" href="/book-placeholder.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/src/styles.css" />
+    <script src="/app-config.js"></script>
+  </head>
+  <body>
+    <header class="site-header">
+      <a class="brand" href="/" aria-label="Serverless Bookstore home">
+        <span class="brand-mark" aria-hidden="true">B</span>
+        <span>Bookshop</span>
+      </a>
+      <div class="account-bar">
+        <span id="account-label" class="account-label"></span>
+        <button id="sign-out-button" class="button button-quiet" type="button" hidden>
+          Sign out
+        </button>
+      </div>
+    </header>
+
+    <main class="page-shell">
+      <section class="hero" aria-labelledby="page-title">
+        <p class="eyebrow">A small collection, thoughtfully chosen</p>
+        <h1 id="page-title">Find your next<br />favorite book.</h1>
+        <p class="hero-copy">
+          Browse the community shelf, or sign in to add a title of your own.
+        </p>
+      </section>
+
+      <p id="notice" class="notice" role="status" aria-live="polite"></p>
+
+      <section id="auth-panel" class="auth-panel panel" aria-labelledby="auth-title">
+        <div class="panel-heading">
+          <div>
+            <p class="eyebrow">Your account</p>
+            <h2 id="auth-title">Welcome back</h2>
+          </div>
+          <div class="auth-tabs" role="group" aria-label="Account action">
+            <button id="show-sign-in" class="tab-button is-active" type="button">
+              Sign in
+            </button>
+            <button id="show-sign-up" class="tab-button" type="button">
+              Create account
+            </button>
+          </div>
+        </div>
+
+        <form id="sign-in-form" class="auth-form">
+          <label for="sign-in-email">Email</label>
+          <input id="sign-in-email" name="email" type="email" autocomplete="username" required />
+          <label for="sign-in-password">Password</label>
+          <input
+            id="sign-in-password"
+            name="password"
+            type="password"
+            autocomplete="current-password"
+            required
+          />
+          <button class="button button-primary" type="submit">Sign in</button>
+        </form>
+
+        <form id="sign-up-form" class="auth-form" hidden>
+          <label for="sign-up-email">Email</label>
+          <input id="sign-up-email" name="email" type="email" autocomplete="email" required />
+          <label for="sign-up-password">Password</label>
+          <input
+            id="sign-up-password"
+            name="password"
+            type="password"
+            autocomplete="new-password"
+            minlength="8"
+            required
+          />
+          <p class="field-hint">Use at least 8 characters with uppercase, lowercase, and a number.</p>
+          <button class="button button-primary" type="submit">Create account</button>
+        </form>
+
+        <form id="confirm-form" class="auth-form" hidden>
+          <p class="form-intro">Enter the verification code sent to your email.</p>
+          <label for="confirm-code">Verification code</label>
+          <input id="confirm-code" name="code" inputmode="numeric" autocomplete="one-time-code" required />
+          <button class="button button-primary" type="submit">Verify email</button>
+          <button id="resend-code-button" class="button button-quiet" type="button">Resend code</button>
+        </form>
+      </section>
+
+      <section id="add-book-panel" class="panel add-book-panel" aria-labelledby="add-book-title" hidden>
+        <div class="panel-heading">
+          <div>
+            <p class="eyebrow">Share a favorite</p>
+            <h2 id="add-book-title">Add a book</h2>
+          </div>
+        </div>
+        <form id="book-form" class="book-form">
+          <div class="form-fields">
+            <label>
+              Title
+              <input name="title" maxlength="200" required />
+            </label>
+            <label>
+              Author
+              <input name="author" maxlength="100" required />
+            </label>
+            <label>
+              Price
+              <input name="price" type="number" min="0" step="0.01" required />
+            </label>
+            <label>
+              Cover image
+              <input name="image" type="file" accept="image/jpeg,image/png" required />
+            </label>
+            <label class="field-wide">
+              Description
+              <textarea name="description" rows="3" maxlength="1000"></textarea>
+            </label>
+          </div>
+          <button class="button button-primary" type="submit">Upload and add book</button>
+        </form>
+      </section>
+
+      <section class="collection" aria-labelledby="collection-title">
+        <div class="collection-heading">
+          <div>
+            <p class="eyebrow">The community shelf</p>
+            <h2 id="collection-title">Books to explore</h2>
+          </div>
+          <label class="search-control">
+            <span class="visually-hidden">Search titles and authors</span>
+            <input id="search-input" type="search" placeholder="Search books…" />
+          </label>
+        </div>
+        <p id="book-count" class="book-count"></p>
+        <div id="book-list" class="book-grid" aria-live="polite"></div>
+        <p id="empty-state" class="empty-state" hidden>No books found. Try another search.</p>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <span>Serverless Bookstore</span>
+      <span>Made for curious readers.</span>
+    </footer>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

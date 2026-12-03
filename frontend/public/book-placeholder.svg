@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="640" viewBox="0 0 480 640" role="img" aria-label="Book cover placeholder">
+  <rect width="480" height="640" fill="#e9e3d8"/>
+  <rect x="82" y="92" width="316" height="456" rx="8" fill="#d4c6ae"/>
+  <path d="M124 92v456" stroke="#b09a78" stroke-width="14"/>
+  <path d="M176 226h164M176 268h130M176 404h164" stroke="#8a765a" stroke-linecap="round" stroke-width="12"/>
+  <circle cx="258" cy="340" r="34" fill="#b09a78"/>
+</svg>

@@ -9,6 +9,7 @@ def test_build_response_includes_cors_and_serializes_decimal():
 
     assert response["statusCode"] == 200
     assert response["headers"]["Access-Control-Allow-Origin"] == "*"
+    assert "DELETE" in response["headers"]["Access-Control-Allow-Methods"]
     assert json.loads(response["body"]) == [{"price": 12.5}]
 
 

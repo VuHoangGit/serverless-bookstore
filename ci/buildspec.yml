@@ -1,0 +1,56 @@
+version: 0.2
+
+env:
+  shell: bash
+
+phases:
+  install:
+    runtime-versions:
+      python: 3.12
+      nodejs: 20
+    commands:
+      - if ! command -v sam >/dev/null 2>&1; then python -m pip install --upgrade aws-sam-cli; fi
+      - npm ci --prefix frontend
+  pre_build:
+    commands:
+      - python -m pip install -r tests/requirements.txt
+      - sam validate --lint
+      - python -m pytest tests/unit -q
+      - npm --prefix frontend run build
+  build:
+    commands:
+      - sam build
+  post_build:
+    commands:
+      - sam package --s3-bucket "$ARTIFACT_BUCKET" --output-template-file packaged.yaml --region "$TARGET_REGION"
+      - sam deploy --template-file packaged.yaml --stack-name "$STACK_NAME" --region "$TARGET_REGION" --role-arn "$DEPLOYMENT_ROLE_ARN" --capabilities CAPABILITY_IAM --no-confirm-changeset --parameter-overrides "Stage=$STAGE" "TableName=$TABLE_NAME"
+      - |
+        set -euo pipefail
+        get_output() {
+          aws cloudformation describe-stacks \
+            --stack-name "$STACK_NAME" \
+            --region "$TARGET_REGION" \
+            --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue | [0]" \
+            --output text
+        }
+        export API_BASE_URL="$(get_output ApiBaseUrl)"
+        export USER_POOL_ID="$(get_output UserPoolId)"
+        export USER_POOL_CLIENT_ID="$(get_output UserPoolClientId)"
+        python -c 'import json, os; from pathlib import Path; config = {"apiBaseUrl": os.environ["API_BASE_URL"], "userPoolId": os.environ["USER_POOL_ID"], "userPoolClientId": os.environ["USER_POOL_CLIENT_ID"]}; Path("frontend/dist/app-config.js").write_text("window.APP_CONFIG = " + json.dumps(config, separators=(",", ":")) + ";\n", encoding="utf-8")'
+        aws s3 sync frontend/dist "s3://$FRONTEND_BUCKET" \
+          --region "$TARGET_REGION" \
+          --delete \
+          --cache-control "public,max-age=31536000,immutable" \
+          --exclude "index.html" \
+          --exclude "app-config.js"
+        aws s3 cp frontend/dist/index.html "s3://$FRONTEND_BUCKET/index.html" \
+          --region "$TARGET_REGION" \
+          --content-type "text/html; charset=utf-8" \
+          --cache-control "no-cache,max-age=0,must-revalidate"
+        aws s3 cp frontend/dist/app-config.js "s3://$FRONTEND_BUCKET/app-config.js" \
+          --region "$TARGET_REGION" \
+          --content-type "application/javascript; charset=utf-8" \
+          --cache-control "no-cache,no-store,must-revalidate"
+        aws cloudfront create-invalidation \
+          --distribution-id "$FRONTEND_DISTRIBUTION_ID" \
+          --paths "/*"
