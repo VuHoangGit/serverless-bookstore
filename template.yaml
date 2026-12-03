@@ -1,0 +1,86 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >-
+  Serverless bookstore API — uses an on-demand DynamoDB table and a paginated
+  Lambda scan to return the public book catalogue.
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+
+Parameters:
+  Stage:
+    Type: String
+    Default: dev
+    AllowedValues:
+      - dev
+      - prod
+    Description: Deployment stage used in the API URL and table name.
+  TableName:
+    Type: String
+    Default: books
+    MinLength: 3
+    MaxLength: 200
+    AllowedPattern: '[A-Za-z0-9_.-]+'
+    Description: Base name for the DynamoDB books table.
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 10
+    MemorySize: 256
+
+Resources:
+  # PAY_PER_REQUEST keeps the demo table capacity-managed and avoids idle throughput.
+  # Delete is intentional: this dev stack is disposable and must be removable with sam delete.
+  BooksTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      TableName: !Sub '${TableName}-${Stage}'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+
+  # The catalogue is public; write routes and authentication are added in later sprints.
+  BookstoreApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      StageName: !Ref Stage
+      Cors:
+        AllowOrigin: "'*'"
+        AllowMethods: "'GET,OPTIONS'"
+        AllowHeaders: "'Content-Type,Authorization'"
+
+  # Scan all pages so DynamoDB's 1 MB per-response limit cannot truncate the catalogue.
+  ListDataFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: list_data.app.lambda_handler
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref BooksTable
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref BooksTable
+      Events:
+        GetBooks:
+          Type: Api
+          Properties:
+            RestApiId: !Ref BookstoreApi
+            Path: /books
+            Method: get
+
+Outputs:
+  ApiUrl:
+    Description: GET /books endpoint for this stage.
+    Value: !Sub 'https://${BookstoreApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/${Stage}/books'
+  TableName:
+    Description: Physical name of the DynamoDB books table.
+    Value: !Ref BooksTable
